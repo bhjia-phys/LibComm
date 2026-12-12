@@ -5,12 +5,29 @@
 
 #pragma once
 
+#define LIBCOMM_HAS_SCOPED_COPY_MERGE_RANK_ORDER 1
+
 namespace Comm
 {
 
 namespace Comm_Tools
 {
 	enum class Lock_Type {Lock_free, Lock_item, Lock_Process, Copy_merge};
+
+	// Select ordered Copy_merge for exchanges initiated on this thread.
+	class ScopedCopyMergeRankOrder
+	{
+	public:
+		ScopedCopyMergeRankOrder() noexcept : previous_(enabled_) { enabled_ = true; }
+		~ScopedCopyMergeRankOrder() { enabled_ = previous_; }
+		ScopedCopyMergeRankOrder(const ScopedCopyMergeRankOrder&) = delete;
+		ScopedCopyMergeRankOrder& operator=(const ScopedCopyMergeRankOrder&) = delete;
+		static bool enabled() noexcept { return enabled_; }
+
+	private:
+		inline static thread_local bool enabled_ = false;
+		const bool previous_;
+	};
 }
 
 }

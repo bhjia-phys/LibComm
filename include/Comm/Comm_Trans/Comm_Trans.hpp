@@ -80,6 +80,10 @@ void Comm_Trans<Tkey,Tvalue,Tdatas_isend,Tdatas_recv>::communicate(
 		state_recv = State_Recv::unstart;
 	std::atomic_flag lock_set_value = ATOMIC_FLAG_INIT;
 	Memory_Check memory(states_send, states_recv);
+	const bool ordered = this->flag_lock_set_value == Comm_Tools::Lock_Type::Copy_merge
+		&& Comm_Tools::ScopedCopyMergeRankOrder::enabled();
+	// Retain decoded contributions by sender while the original receive loop makes progress.
+	std::vector<std::optional<Tdatas_recv>> contributions(ordered ? this->comm_size : 0);
 
 	// initialization
 	int rank_isend_tmp1=1, rank_isend_tmp2=1, rank_isend_tmp3=1;
@@ -112,13 +116,16 @@ void Comm_Trans<Tkey,Tvalue,Tdatas_isend,Tdatas_recv>::communicate(
 				buffers_recv[rank_recv],
 				states_recv[rank_recv]);
 
-			std::async (std::launch::async,
+			auto receive = std::async (std::launch::async,
 				&Comm_Trans::iar_data, this,
 					rank_recv,
 					std::ref(buffers_recv[rank_recv]),
 					std::ref(lock_set_value),
 					std::ref(datas_recv),
-					std::ref(states_recv[rank_recv]));
+					std::ref(states_recv[rank_recv]),
+					ordered ? &contributions[rank_recv] : nullptr);
+			if (ordered) receive.get();
+			else receive.wait();
 		}
 
 		if (rank_isend_tmp1<this->comm_size+1 && memory.enough_send())
@@ -169,6 +176,11 @@ void Comm_Trans<Tkey,Tvalue,Tdatas_isend,Tdatas_recv>::communicate(
 			}
 			else {break;}
 		}
+	}
+	for (auto &contribution : contributions)
+	{
+		this->add_datas(std::move(contribution.value()), datas_recv);
+		contribution.reset();
 	}
 }
 
@@ -247,7 +259,8 @@ void Comm_Trans<Tkey,Tvalue,Tdatas_isend,Tdatas_recv>::iar_data (
 	std::vector<char> &buffer_recv,
 	std::atomic_flag &lock_set_value,
 	Tdatas_recv &datas_recv,
-	std::atomic<State_Recv> &state_recv) const
+	std::atomic<State_Recv> &state_recv,
+	std::optional<Tdatas_recv>* ordered_contribution) const
 {
 	assert(state_recv == State_Recv::finish_recv);
 	state_recv = State_Recv::begin_iar;
@@ -305,9 +318,14 @@ void Comm_Trans<Tkey,Tvalue,Tdatas_isend,Tdatas_recv>::iar_data (
 
 				this->set_value_recv (std::move(key), std::move(value), datas_local);
 			}
-			while (lock_set_value.test_and_set(std::memory_order_seq_cst)) std::this_thread::yield();
-			this->add_datas (std::move(datas_local), datas_recv);
-			lock_set_value.clear(std::memory_order_seq_cst);
+			if (ordered_contribution)
+				ordered_contribution->emplace(std::move(datas_local));
+			else
+			{
+				while (lock_set_value.test_and_set(std::memory_order_seq_cst)) std::this_thread::yield();
+				this->add_datas (std::move(datas_local), datas_recv);
+				lock_set_value.clear(std::memory_order_seq_cst);
+			}
 		}
 		else
 		{
