@@ -80,6 +80,17 @@ void Comm_Trans<Tkey,Tvalue,Tdatas_isend,Tdatas_recv>::communicate(
 		state_recv = State_Recv::unstart;
 	std::atomic_flag lock_set_value = ATOMIC_FLAG_INIT;
 	Memory_Check memory(states_send, states_recv);
+	const bool ordered = Comm_Tools::ScopedCopyMergeRankOrder::enabled()
+		&& this->flag_lock_set_value == Comm_Tools::Lock_Type::Copy_merge;
+	// Both futures are consumed immediately. In ordered mode archive on
+	// the caller to avoid a thread creation and join for every peer.
+	// MPI still probes any source and posts nonblocking sends as before.
+	const auto launch = ordered ? std::launch::deferred : std::launch::async;
+	// One archive per source, including peers with no keys. Reserve once
+	// without default-constructing user-defined receive containers.
+	std::vector<std::size_t> by_source(ordered ? this->comm_size : 0);
+	std::vector<Tdatas_recv> contributions;
+	contributions.reserve(by_source.size());
 
 	// initialization
 	int rank_isend_tmp1=1, rank_isend_tmp2=1, rank_isend_tmp3=1;
@@ -112,19 +123,23 @@ void Comm_Trans<Tkey,Tvalue,Tdatas_isend,Tdatas_recv>::communicate(
 				buffers_recv[rank_recv],
 				states_recv[rank_recv]);
 
-			std::async (std::launch::async,
+			if (ordered) by_source[rank_recv] = contributions.size();
+			auto receive = std::async (launch,
 				&Comm_Trans::iar_data, this,
 					rank_recv,
 					std::ref(buffers_recv[rank_recv]),
 					std::ref(lock_set_value),
 					std::ref(datas_recv),
-					std::ref(states_recv[rank_recv]));
+					std::ref(states_recv[rank_recv]),
+					ordered ? &contributions : nullptr);
+			if (ordered) receive.get();
+			else receive.wait();
 		}
 
 		if (rank_isend_tmp1<this->comm_size+1 && memory.enough_send())
 		{
 			const int rank_isend = (rank_isend_tmp1 + this->rank_mine) % this->comm_size;
-			futures_oar[rank_isend] = std::async (std::launch::async,
+			futures_oar[rank_isend] = std::async (launch,
 				&Comm_Trans::oar_data, this,
 					rank_isend,
 					std::cref(datas_isend),
@@ -170,6 +185,9 @@ void Comm_Trans<Tkey,Tvalue,Tdatas_isend,Tdatas_recv>::communicate(
 			else {break;}
 		}
 	}
+	assert(contributions.size() == by_source.size());
+	for (const auto index : by_source)
+		this->add_datas(std::move(contributions[index]), datas_recv);
 }
 
 
@@ -247,7 +265,8 @@ void Comm_Trans<Tkey,Tvalue,Tdatas_isend,Tdatas_recv>::iar_data (
 	std::vector<char> &buffer_recv,
 	std::atomic_flag &lock_set_value,
 	Tdatas_recv &datas_recv,
-	std::atomic<State_Recv> &state_recv) const
+	std::atomic<State_Recv> &state_recv,
+	std::vector<Tdatas_recv>* ordered_contributions) const
 {
 	assert(state_recv == State_Recv::finish_recv);
 	state_recv = State_Recv::begin_iar;
@@ -305,9 +324,14 @@ void Comm_Trans<Tkey,Tvalue,Tdatas_isend,Tdatas_recv>::iar_data (
 
 				this->set_value_recv (std::move(key), std::move(value), datas_local);
 			}
-			while (lock_set_value.test_and_set(std::memory_order_seq_cst)) std::this_thread::yield();
-			this->add_datas (std::move(datas_local), datas_recv);
-			lock_set_value.clear(std::memory_order_seq_cst);
+			if (ordered_contributions)
+				ordered_contributions->emplace_back(std::move(datas_local));
+			else
+			{
+				while (lock_set_value.test_and_set(std::memory_order_seq_cst)) std::this_thread::yield();
+				this->add_datas (std::move(datas_local), datas_recv);
+				lock_set_value.clear(std::memory_order_seq_cst);
+			}
 		}
 		else
 		{
