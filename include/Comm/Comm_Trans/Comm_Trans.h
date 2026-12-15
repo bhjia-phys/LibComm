@@ -77,15 +77,13 @@ private:
 		std::vector<char> &buffer_recv,
 		std::atomic_flag &lock_set_value,
 		Tdatas_recv &datas_recv,
-		std::atomic<State_Recv> &state_recv,
-		std::vector<Tdatas_recv>* ordered_contributions) const;
+		std::atomic<State_Recv> &state_recv) const;
 	bool check_finish(
 		const std::vector<std::atomic<State_Send>> &states_send,
 		const std::vector<std::atomic<State_Recv>> &states_recv) const;
 
 public:
-	// Borrow the communicator, keeping a copy of the handle even for MPI_COMM_WORLD.
-	const MPI_Comm mpi_comm;
+	const MPI_Comm &mpi_comm;
 	int rank_mine = 0;
 	int comm_size = 1;
 
